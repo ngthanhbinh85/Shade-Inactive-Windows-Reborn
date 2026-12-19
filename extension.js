@@ -17,16 +17,13 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import GObject from 'gi://GObject';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
- // 1.0.3 added, for drawing active window shadow 
-import Cairo from 'gi://cairo';
 import Cogl from 'gi://Cogl';
-import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const EFFECT_NAME = 'shade-inactive-windows-reborn-binhnguyensoft-com';
 const SHADE_PROPERTY = `@effects.${EFFECT_NAME}.shade-value`;
 
-// Fix for Fedora Workstation 39: Cogl.Color.from_string is unavailable 
+// GNOME 45
 const Color = Cogl.Color?.from_string ? Cogl.Color : Clutter.Color;
 
 const PreviewSafeBrightnessEffect = GObject.registerClass({
@@ -57,6 +54,41 @@ class PreviewSafeBrightnessEffect extends Clutter.BrightnessContrastEffect {
     }
 });
 
+const ShadowActor = GObject.registerClass(
+class ShadeInactiveWindowsShadow extends Clutter.Actor {
+    setSlices(width, height) {
+        this.set_size(width, height);
+        const s = this.slice;
+        const xs = [0, s, width - s, width];
+        const ys = [0, s, height - s, height];
+        const size = this.texture.get_width();
+        const cut = 1 - 1 / size;
+        const edge = 1 - 0.5 / size;
+        const uv = [0, cut, edge, edge, cut, 0];
+
+        this.tiles = [];
+        for (let row = 0; row < 3; row++) {
+            for (let col = 0; col < 3; col++) {
+                if (row === 1 && col === 1)
+                    continue;
+
+                const box = Clutter.ActorBox.new(xs[col], ys[row], xs[col + 1], ys[row + 1]);
+                this.tiles.push([box, uv[2 * col], uv[2 * row], uv[2 * col + 1], uv[2 * row + 1]]);
+            }
+        }
+    }
+
+    vfunc_paint_node(root) {
+        const {red, green, blue} = this.tint;
+        const color = new Color({red, green, blue, alpha: this.get_paint_opacity()});
+        const filter = Clutter.ScalingFilter.LINEAR;
+        const node = Clutter.TextureNode.new(this.texture, color, filter, filter);
+        for (const tile of this.tiles)
+            node.add_texture_rectangle(...tile);
+        root.add_child(node);
+    }
+});
+
 export default class ShadeInactiveWindowsExtension extends Extension {
     enable() {
         this._actors = new Map();
@@ -65,11 +97,15 @@ export default class ShadeInactiveWindowsExtension extends Extension {
         this._windowTracker = Shell.WindowTracker.get_default();
         this._settings = this.getSettings();
 
-        this._initShadow(); //
+        this._initShadow(); 
 
         this._reloadSettings();
 
         this._connect(this._settings, 'changed', (_settings, key) => {
+
+            if (key.startsWith('shadow-'))
+                return;
+
             if (key === 'fade-duration') {
                 this._duration = this._settings.get_int('fade-duration');
                 return;
@@ -106,12 +142,10 @@ export default class ShadeInactiveWindowsExtension extends Extension {
         this._windowTracker = null;
         this._excludedApps = null;
         
-        //
         this._disconnectShadow();
-        if (this._repaintId) {
-            this._actorShadow.disconnect(this._repaintId);
-            this._repaintId = null;
-        }
+
+        this._actorShadow.texture = null;
+
         this._bindShadowX = this._bindShadowY = null;
         this._actorShadow.destroy();
         this._actorShadow = this._focusActorShadow = this._windowShadow = null;
@@ -200,10 +234,11 @@ export default class ShadeInactiveWindowsExtension extends Extension {
         actor.remove_effect(state.effect);
     }
 
-    //
     _initShadow() {
         this._signalsShadow = [];
-        this._actorShadow = new St.DrawingArea({reactive: false, can_focus: false, visible: false});
+
+        this._actorShadow = new ShadowActor({reactive: false, visible: false});
+
         global.window_group.add_child(this._actorShadow);
 
         this._bindShadowX = new Clutter.BindConstraint({coordinate: Clutter.BindCoordinate.X});
@@ -211,7 +246,12 @@ export default class ShadeInactiveWindowsExtension extends Extension {
         this._actorShadow.add_constraint(this._bindShadowX);
         this._actorShadow.add_constraint(this._bindShadowY);
 
-        this._repaintId = this._actorShadow.connect('repaint', () => this._drawShadow());
+        this._connect(this._actorShadow, 'resource-scale-changed', () => {
+            if (this._actorShadow.visible)
+                this._drawShadow();
+            else
+                this._shadowFrame = null;
+        });
         
         this._connect(global.display, 'notify::focus-window', () => this._focusShadow());
         this._connect(global.display, 'restacked', () => this._syncShadow());
@@ -223,8 +263,16 @@ export default class ShadeInactiveWindowsExtension extends Extension {
         this._connect(this._settings, 'changed', (_settings, key) => {
             if (key.startsWith('shadow-')) {
                 this._readShadowSettings();
-                this._syncShadow(true);
-                this._actorShadow.queue_repaint();
+
+                if (key === 'shadow-color') {
+                    this._actorShadow.tint = this._shadowColor;
+                    this._actorShadow.queue_redraw();
+                    return;
+                }
+
+                if (key === 'shadow-width' || key === 'shadow-radius')
+                    this._shadowFrame = null;
+                this._syncShadow();
             }
         });
         this._readShadowSettings();
@@ -232,71 +280,55 @@ export default class ShadeInactiveWindowsExtension extends Extension {
     }
     
     _drawShadow() {
-        const cr = this._actorShadow.get_context();
-        try {
-            cr.setOperator(Cairo.Operator.CLEAR);
-            cr.paint();
-            cr.setOperator(Cairo.Operator.OVER);
-
-            if (!this._shadowFrame)
-                return;
-
-            const {width, height} = this._shadowFrame;
-            const pad = this._shadowPad;
-            const [sw, sh] = this._actorShadow.get_surface_size();
-
-            cr.rectangle(0, 0, sw, sh);
-            this._roundedRectShadow(cr, pad, pad, width, height, this._shadowRadius);
-            cr.setFillRule(Cairo.FillRule.EVEN_ODD);
-            cr.clip();
-            cr.setFillRule(Cairo.FillRule.WINDING);
-
-            const scolor = this._shadowColor;
-            const swidth = this._shadowWidth;
-            
-            const steps = Math.min(Math.max(swidth, 8), 24);
-            const stepAlpha = (this._shadowOpacity / steps) * 1.5;
-            
-            for (let i = 0; i < steps; i++) {
-                const t = i / steps;
-                
-                const extent = swidth * t;
-
-                const factor = (1 - t) * (1 - t);
-                const currentAlpha = stepAlpha * factor;
-
-                cr.setSourceRGBA(
-                    scolor.red / 255, 
-                    scolor.green / 255, 
-                    scolor.blue / 255, 
-                    currentAlpha
-                );
-
-                this._roundedRectShadow(
-                    cr, 
-                    pad - extent, 
-                    pad - extent,
-                    width + extent * 2, 
-                    height + extent * 2, 
-                    this._shadowRadius + extent
-                );
-                cr.fill();
-            }
-        } finally {
-            cr.$dispose();
+        const shadow = this._actorShadow;
+        const {width, height} = this._shadowFrame;
+        const radius = Math.min(this._shadowRadius, width / 2, height / 2);
+        const spread = this._shadowWidth;
+        const slice = this._shadowPad + radius;
+        const pixels = Math.ceil(slice * shadow.get_resource_scale());
+        if (shadow.slice !== slice || shadow.spread !== spread || shadow.pixels !== pixels) {
+            shadow.texture = this._createShadowTexture(pixels, radius, spread, pixels / slice);
+            shadow.slice = slice;
+            shadow.spread = spread;
+            shadow.pixels = pixels;
         }
+
+        shadow.tint = this._shadowColor;
+        shadow.setSlices(width + this._shadowPad * 2, height + this._shadowPad * 2);
+        shadow.queue_redraw();
     }
-    
-    _roundedRectShadow(cr, x, y, width, height, radius) {
-        const r = Math.max(0, Math.min(radius, width / 2, height / 2));
-        cr.newSubPath();
-        cr.arc(x + width - r, y + r, r, -Math.PI / 2, 0);
-        cr.arc(x + width - r, y + height - r, r, 0, Math.PI / 2);
-        cr.arc(x + r, y + height - r, r, Math.PI / 2, Math.PI);
-        cr.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5);
-        cr.closePath();
+
+    _createShadowTexture(pixels, radius, spread, scale) {
+        const size = pixels + 1;
+        const data = new Uint8Array(size * size * 4).fill(255);
+        for (let y = 0; y < size; y++) {
+            const dy = Math.max(0, pixels - y - 0.5);
+            for (let x = 0; x < size; x++) {
+                const dx = Math.max(0, pixels - x - 0.5);
+                const distance = Math.sqrt(dx * dx + dy * dy) - radius * scale;
+                const coverage = Math.min(1, Math.max(0, distance + 0.5));
+                const t = Math.min(1, Math.max(0, distance / (spread * scale)));
+                data[(y * size + x) * 4 + 3] = Math.round(255 * coverage * (1 - t) ** 3);
+            }
+        }
+
+        // GNOME 45
+        if (!Cogl.Texture2D?.new_from_data) {
+            const image = new Clutter.Image();
+            image.set_data(data, Cogl.PixelFormat.RGBA_8888, size, size, size * 4);
+            return image.get_texture();
+        }
+
+        // GNOME 51
+        const backend = Clutter.get_default_backend?.() ??
+            this._actorShadow.get_context().get_backend();
+            
+        const context = backend.get_cogl_context();
+        
+        return Cogl.Texture2D.new_from_data(context, size, size,
+            Cogl.PixelFormat.RGBA_8888, size * 4, data);
     }
-    
+
     _focusShadow() {
         const window = global.display.focus_window;
         const actor = window?.get_compositor_private();
@@ -334,6 +366,7 @@ export default class ShadeInactiveWindowsExtension extends Extension {
 
     _syncShadow(updateGeometry = false) {
 
+        const previous = this._shadowFrame;
         if (updateGeometry)
             this._shadowFrame = null;
 
@@ -342,20 +375,24 @@ export default class ShadeInactiveWindowsExtension extends Extension {
         const parent = actor?.get_parent();
         const types = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG];
         
-        if (!this._shadowEnabled || !window || !parent || parent !== global.window_group ||
+        
+        if (!this._shadowEnabled || !this._shadowWidth || !this._shadowOpacity ||
+            !window || !parent || parent !== global.window_group ||
             !actor.visible || !actor.mapped || window.minimized || window.is_fullscreen() ||
             (window.maximized_horizontally && window.maximized_vertically) ||
             !window.located_on_workspace(global.workspace_manager.get_active_workspace()) ||
             !types.includes(window.get_window_type()) || Main.overview.visible ||
             Main.sessionMode.isLocked || actor.scale_x !== 1 || actor.scale_y !== 1 ||
             actor.translation_x !== 0 || actor.translation_y !== 0) {
-            
             this._actorShadow.hide();
+            
             return;
         }
+
         parent.set_child_below_sibling(this._actorShadow, actor);
 
-        if (updateGeometry || !this._shadowFrame) {
+        if (!this._shadowFrame) {
+
             const frame = window.get_frame_rect();
             const buffer = window.get_buffer_rect();
             const pad = this._shadowWidth + 2;
@@ -363,10 +400,14 @@ export default class ShadeInactiveWindowsExtension extends Extension {
             this._shadowPad = pad;
             this._bindShadowX.set_offset(frame.x - buffer.x - pad);
             this._bindShadowY.set_offset(frame.y - buffer.y - pad);
-            this._actorShadow.set_size(frame.width + pad * 2, frame.height + pad * 2);
+ 
+            if (!previous || frame.width !== previous.width || frame.height !== previous.height)
+                this._drawShadow();
+   
         }
 
-        this._actorShadow.opacity = actor.opacity;
+        this._actorShadow.opacity = Math.round(actor.opacity * this._shadowOpacity);
+
         this._actorShadow.show();
     }
     

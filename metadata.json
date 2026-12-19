@@ -5,6 +5,6 @@
   "description": "Shades inactive windows with customizable shade level, transition duration, and app exclusion list. You can also amplify the drop shadow on the active window to make it pop. Rewritten and modernized version inspired by the original Shade Inactive Windows extension by hepaajan.",
   "settings-schema": "org.gnome.shell.extensions.shade-inactive-windows-reborn",
   "url": "https://github.com/ngthanhbinh85/shade-inactive-windows-reborn",
-  "version-name": "1.0.4",
+  "version-name": "1.0.5",
   "gettext-domain": "shade-inactive-windows-reborn"
 }
